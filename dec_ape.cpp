@@ -153,8 +153,31 @@ private:
 typedef struct
 {
 	GF_FilterPid *ipid, *opid;
-	Bool is_playing;
+
+	/* the file, whose packet is kept until its last block is out */
+	GF_APEMemIO *io;
+	IAPEDecompress *dec;
+	char *raw;
+	u32 sample_rate, channels, bytes_per_sample, block_align;
+	u64 done, total;
 } GF_APEDecCtx;
+
+static void apedec_close(GF_APEDecCtx *ctx)
+{
+	if (ctx->dec)
+		delete ctx->dec;
+	if (ctx->io)
+		delete ctx->io;
+	if (ctx->raw)
+		gf_free(ctx->raw);
+	ctx->dec = NULL;
+	ctx->io = NULL;
+	ctx->raw = NULL;
+	ctx->done = ctx->total = 0;
+}
+
+/* blocks decoded per packet, about half a second */
+#define APE_CHUNK	22050
 
 /* PROP_UINT()/PROP_LONGUINT() take the address of a C99 compound literal,
  * which C++ has no equivalent for; these give the value real storage instead
@@ -186,6 +209,7 @@ static GF_Err apedec_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool is
 			gf_filter_pid_remove(ctx->opid);
 			ctx->opid = NULL;
 		}
+		apedec_close(ctx);
 		ctx->ipid = NULL;
 		return GF_OK;
 	}
@@ -204,31 +228,70 @@ static GF_Err apedec_configure_pid(GF_Filter *filter, GF_FilterPid *pid, Bool is
 	apedec_set_uint(ctx->opid, GF_PROP_PID_SAMPLE_RATE, 44100);
 	apedec_set_uint(ctx->opid, GF_PROP_PID_TIMESCALE, 44100);
 	apedec_set_uint(ctx->opid, GF_PROP_PID_NUM_CHANNELS, 2);
+	apedec_set_longuint(ctx->opid, GF_PROP_PID_CHANNEL_LAYOUT, GF_AUDIO_CH_FRONT_LEFT | GF_AUDIO_CH_FRONT_RIGHT);
 
 	return GF_OK;
 }
 
-static Bool apedec_process_event(GF_Filter *filter, const GF_FilterEvent *evt)
+/* Opens the file and checks what the SDK does not: it ends the module, instead
+ * of returning an error, on a compression level that it does not know. */
+static GF_Err apedec_open(GF_APEDecCtx *ctx, const u8 *data, u32 size)
 {
-	GF_APEDecCtx *ctx = (GF_APEDecCtx *)gf_filter_get_udta(filter);
-	switch (evt->base.type)
+	int err = 0;
+	int version, level;
+	s64 total;
+
+	apedec_emit_weak_symbols();
+	ctx->io = new GF_APEMemIO(data, size);
+	ctx->dec = CreateIAPEDecompressEx(ctx->io, &err);
+	if (!ctx->dec)
 	{
-	case GF_FEVT_PLAY:
-		ctx->is_playing = GF_TRUE;
-		return GF_FALSE;
-	case GF_FEVT_STOP:
-		ctx->is_playing = GF_FALSE;
-		return GF_FALSE;
-	default:
-		return GF_FALSE;
+		GF_LOG(GF_LOG_ERROR, GF_LOG_CODEC, ("[APEDec] Not a Monkey's Audio file (error %d)\n", err));
+		return GF_NON_COMPLIANT_BITSTREAM;
 	}
+	version = (int)ctx->dec->GetInfo(APE_INFO_FILE_VERSION);
+	level = (int)ctx->dec->GetInfo(APE_INFO_COMPRESSION_LEVEL);
+	total = (s64)ctx->dec->GetInfo(APE_DECOMPRESS_TOTAL_BLOCKS);
+	ctx->sample_rate = (u32)ctx->dec->GetInfo(APE_INFO_SAMPLE_RATE);
+	ctx->channels = (u32)ctx->dec->GetInfo(APE_INFO_CHANNELS);
+	ctx->bytes_per_sample = (u32)ctx->dec->GetInfo(APE_INFO_BYTES_PER_SAMPLE);
+	ctx->block_align = (u32)ctx->dec->GetInfo(APE_INFO_BLOCK_ALIGN);
+
+	if ((version < 3930) || (version > 3990)
+		|| (level < COMPRESSION_LEVEL_FAST) || (level % 1000)
+		|| (level > ((version >= 3950) ? COMPRESSION_LEVEL_INSANE : COMPRESSION_LEVEL_EXTRA_HIGH)))
+	{
+		GF_LOG(GF_LOG_ERROR, GF_LOG_CODEC, ("[APEDec] Version %d with compression level %d is not supported\n", version, level));
+		return GF_NOT_SUPPORTED;
+	}
+	if ((ctx->channels < 1) || (ctx->channels > 2) || (ctx->bytes_per_sample < 1) || (ctx->bytes_per_sample > 3)
+		|| (ctx->block_align != ctx->channels * ctx->bytes_per_sample)
+		|| !ctx->sample_rate || (ctx->sample_rate > 768000) || (total <= 0))
+	{
+		GF_LOG(GF_LOG_ERROR, GF_LOG_CODEC, ("[APEDec] Unsupported sound: %u channels, %u bytes per sample, %u Hz\n", ctx->channels, ctx->bytes_per_sample, ctx->sample_rate));
+		return GF_NOT_SUPPORTED;
+	}
+	ctx->raw = (char *)gf_malloc((size_t)APE_CHUNK * ctx->block_align);
+	if (!ctx->raw)
+		return GF_OUT_OF_MEM;
+	ctx->total = (u64)total;
+	ctx->done = 0;
+
+	apedec_set_uint(ctx->opid, GF_PROP_PID_SAMPLE_RATE, ctx->sample_rate);
+	apedec_set_uint(ctx->opid, GF_PROP_PID_TIMESCALE, ctx->sample_rate);
+	apedec_set_uint(ctx->opid, GF_PROP_PID_NUM_CHANNELS, ctx->channels);
+	apedec_set_longuint(ctx->opid, GF_PROP_PID_CHANNEL_LAYOUT, (ctx->channels == 1) ? GF_AUDIO_CH_FRONT_CENTER : (GF_AUDIO_CH_FRONT_LEFT | GF_AUDIO_CH_FRONT_RIGHT));
+	return GF_OK;
 }
 
+/* The sound leaves as it is decoded, a packet per call: a whole album in one
+ * file would not fit in memory otherwise. */
 static GF_Err apedec_process(GF_Filter *filter)
 {
 	GF_FilterPacket *pck, *dst_pck;
-	u8 *data, *output;
-	u32 size;
+	u8 *output;
+	u32 i, nb_samples;
+	int got = 0;
 	GF_APEDecCtx *ctx = (GF_APEDecCtx *)gf_filter_get_udta(filter);
 
 	pck = gf_filter_pid_get_packet(ctx->ipid);
@@ -241,114 +304,67 @@ static GF_Err apedec_process(GF_Filter *filter)
 		}
 		return GF_OK;
 	}
-	data = (u8 *)gf_filter_pck_get_data(pck, &size);
-	if (!data)
+
+	if (!ctx->dec)
 	{
+		u32 size;
+		const u8 *data = gf_filter_pck_get_data(pck, &size);
+		GF_Err e = data ? apedec_open(ctx, data, size) : GF_IO_ERR;
+		if (e)
+		{
+			apedec_close(ctx);
+			gf_filter_pid_drop_packet(ctx->ipid);
+			return e;
+		}
+	}
+	if (gf_filter_pid_would_block(ctx->opid))
+		return GF_OK;
+
+	/* a damaged frame comes out as silence, with an error */
+	if ((ctx->done < ctx->total) && ctx->dec->GetData(ctx->raw, APE_CHUNK, &got))
+	{
+		GF_LOG(GF_LOG_WARNING, GF_LOG_CODEC, ("[APEDec] Damaged data after " LLU " of " LLU " samples\n", ctx->done, ctx->total));
+	}
+	if ((got <= 0) || (got > APE_CHUNK))
+	{
+		GF_Err e = ctx->done ? GF_EOS : GF_NON_COMPLIANT_BITSTREAM;
+		apedec_close(ctx);
 		gf_filter_pid_drop_packet(ctx->ipid);
-		return GF_IO_ERR;
+		gf_filter_pid_set_eos(ctx->opid);
+		return e;
 	}
 
+	nb_samples = (u32)got * ctx->channels;
+	dst_pck = gf_filter_pck_new_alloc(ctx->opid, nb_samples * (u32)sizeof(s16), &output);
+	if (!dst_pck)
+		return GF_OUT_OF_MEM;
+
+	/* The library returns native WAV samples: 8-bit unsigned, or 16/24-bit
+	 * signed little endian. Everything is brought back to 16-bit signed. */
+	if (ctx->bytes_per_sample == 2)
 	{
-		GF_APEMemIO io(data, size);
-		apedec_emit_weak_symbols();
-		int err = 0;
-		IAPEDecompress *dec = CreateIAPEDecompressEx(&io, &err);
-		if (!dec)
-		{
-			gf_filter_pid_drop_packet(ctx->ipid);
-			GF_LOG(GF_LOG_ERROR, GF_LOG_CODEC, ("[APEDec] Not a Monkey's Audio file (error %d)\n", err));
-			return GF_NON_COMPLIANT_BITSTREAM;
-		}
-
-		u32 sample_rate = (u32)dec->GetInfo(APE_INFO_SAMPLE_RATE);
-		u32 channels = (u32)dec->GetInfo(APE_INFO_CHANNELS);
-		u32 bytes_per_sample = (u32)dec->GetInfo(APE_INFO_BYTES_PER_SAMPLE);
-		u32 block_align = (u32)dec->GetInfo(APE_INFO_BLOCK_ALIGN);
-		s64 total_blocks = (s64)dec->GetInfo(APE_DECOMPRESS_TOTAL_BLOCKS);
-
-		if (!sample_rate || !channels || (total_blocks <= 0) || !block_align)
-		{
-			delete dec;
-			gf_filter_pid_drop_packet(ctx->ipid);
-			return GF_NON_COMPLIANT_BITSTREAM;
-		}
-
-		char *raw = (char *)gf_malloc((size_t)total_blocks * block_align);
-		if (!raw)
-		{
-			delete dec;
-			gf_filter_pid_drop_packet(ctx->ipid);
-			return GF_OUT_OF_MEM;
-		}
-
-		s64 done = 0;
-		while (done < total_blocks)
-		{
-			int got = 0;
-			int chunk = (int)((total_blocks - done > 4096) ? 4096 : (total_blocks - done));
-			if (dec->GetData(raw + done * block_align, chunk, &got) != 0)
-				break;
-			if (got <= 0)
-				break;
-			done += got;
-		}
-		delete dec;
-		gf_filter_pid_drop_packet(ctx->ipid);
-
-		if (!done)
-		{
-			gf_free(raw);
-			GF_LOG(GF_LOG_ERROR, GF_LOG_CODEC, ("[APEDec] File decoded to no audio\n"));
-			return GF_NON_COMPLIANT_BITSTREAM;
-		}
-
-		apedec_set_uint(ctx->opid, GF_PROP_PID_SAMPLE_RATE, sample_rate);
-		apedec_set_uint(ctx->opid, GF_PROP_PID_TIMESCALE, sample_rate);
-		apedec_set_uint(ctx->opid, GF_PROP_PID_NUM_CHANNELS, channels);
-		apedec_set_longuint(ctx->opid, GF_PROP_PID_CHANNEL_LAYOUT, (channels == 1) ? GF_AUDIO_CH_FRONT_CENTER : (GF_AUDIO_CH_FRONT_LEFT | GF_AUDIO_CH_FRONT_RIGHT));
-
-		u32 out_samples = (u32)(done * channels);
-		dst_pck = gf_filter_pck_new_alloc(ctx->opid, out_samples * (u32)sizeof(s16), &output);
-		if (!dst_pck)
-		{
-			gf_free(raw);
-			return GF_OUT_OF_MEM;
-		}
-
-		/* The library returns native WAV samples: 8-bit unsigned, or 16/24-bit
-		 * signed little endian. Everything is brought back to 16-bit signed. */
-		if (bytes_per_sample == 2)
-		{
-			memcpy(output, raw, out_samples * sizeof(s16));
-		}
-		else
-		{
-			s16 *dst = (s16 *)output;
-			for (u32 i = 0; i < out_samples; i++)
-			{
-				const unsigned char *p = (const unsigned char *)raw + (size_t)i * bytes_per_sample;
-				if (bytes_per_sample == 1)
-					dst[i] = (s16)(((int)p[0] - 128) << 8);
-				else if (bytes_per_sample == 3)
-					dst[i] = (s16)((s32)((u32)p[1] | ((u32)p[2] << 8)));
-				else
-					dst[i] = 0;
-			}
-		}
-		gf_free(raw);
-
-		gf_filter_pck_set_cts(dst_pck, 0);
-		gf_filter_pck_set_sap(dst_pck, GF_FILTER_SAP_1);
-		gf_filter_pck_set_duration(dst_pck, (u32)done);
-		gf_filter_pck_send(dst_pck);
+		memcpy(output, ctx->raw, nb_samples * sizeof(s16));
+	}
+	else
+	{
+		s16 *dst = (s16 *)output;
+		const u8 *p = (const u8 *)ctx->raw;
+		for (i = 0; i < nb_samples; i++, p += ctx->bytes_per_sample)
+			dst[i] = (ctx->bytes_per_sample == 1) ? (s16)(((int)p[0] - 128) * 256) : (s16)(p[1] | (p[2] << 8));
 	}
 
-	gf_filter_pid_set_eos(ctx->opid);
-	return GF_EOS;
+	gf_filter_pck_set_cts(dst_pck, ctx->done);
+	gf_filter_pck_set_sap(dst_pck, GF_FILTER_SAP_1);
+	gf_filter_pck_set_duration(dst_pck, (u32)got);
+	gf_filter_pck_send(dst_pck);
+	ctx->done += (u32)got;
+	gf_filter_post_process_task(filter);
+	return GF_OK;
 }
 
 static void apedec_finalize(GF_Filter *filter)
 {
+	apedec_close((GF_APEDecCtx *)gf_filter_get_udta(filter));
 }
 
 static const GF_FilterCapability APEDecCaps[] =
@@ -368,7 +384,6 @@ GF_FilterRegister APEDecoderRegister = {
 	SETCAPS(APEDecCaps),
 	.configure_pid = apedec_configure_pid,
 	.process = apedec_process,
-	.process_event = apedec_process_event,
 	.finalize = apedec_finalize,
 };
 

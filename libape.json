@@ -1,14 +1,19 @@
 {
     "name": "libape",
-    "description": "Monkey's Audio decoder",
+    "version": "1.0.0",
+    "description": "Monkey's Audio decoder (APE)",
     "filters": [
         "apedec"
     ],
-    "help": "This filter decodes Monkey's Audio (.ape) files using the Monkey's Audio SDK.",
+    "help": "This filter decodes Monkey's Audio files (.ape, versions 3.93 to 3.99, all compression levels), mono or stereo, to 16-bit sound, with the Monkey's Audio SDK. The sound leaves as it is decoded. Files of 24 bits lose their last 8. Later versions of the format (32 bits, more than two channels) are not supported.",
     "support": [
         "audio"
     ],
-    "sources": "https://bevara.ddns.net/sources/libape.accessor",
+    "sources": "https://github.com/Bevara/libape",
+    "projects": [
+        "gpac",
+        "monkeys-audio"
+    ],
     "filter_source": {
         "apedec": "dec_ape.cpp"
     },
@@ -17,6 +22,8 @@
     },
     "using": [
         "mm_solver_minimal_1.0.1",
+        "mm_solver_minimal_1.0.8",
+        "mm_solver_minimal_1.0.9",
         "mm_solver_1.0.1",
         "mm_solver_1.0.2",
         "mm_solver_1.0.3",
@@ -25,11 +32,14 @@
         "mm_solver_1.0.6",
         "mm_solver_1.0.7",
         "mm_solver_1.0.8",
-        "mm_solver_1.0.9"
+        "mm_solver_1.0.9",
+        "mm_solver_1.0.17",
+        "mm_solver_1.0.18",
+        "mm_solver_1.0.19"
     ],
     "patents": {
         "status": "royalty-free",
-        "note": "Monkey's Audio",
-        "checked": "2026-10-16"
+        "note": "Monkey's Audio is published by its author with its source code, for any product; no patent known",
+        "checked": "2026-12-27"
     }
 }

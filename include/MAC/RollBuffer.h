@@ -38,7 +38,7 @@ public:
 
     void Roll()
     {
-        memcpy(&m_pData[0], &m_pCurrent[-m_nHistoryElements], m_nHistoryElements * sizeof(TYPE));
+        memmove(&m_pData[0], &m_pCurrent[-m_nHistoryElements], m_nHistoryElements * sizeof(TYPE));
         m_pCurrent = &m_pData[m_nHistoryElements];
     }
 
@@ -90,7 +90,7 @@ public:
 
     void Roll()
     {
-        memcpy(&m_pData[0], &m_pCurrent[-HISTORY_ELEMENTS], HISTORY_ELEMENTS * sizeof(TYPE));
+        memmove(&m_pData[0], &m_pCurrent[-HISTORY_ELEMENTS], HISTORY_ELEMENTS * sizeof(TYPE));
         m_pCurrent = &m_pData[HISTORY_ELEMENTS];
     }
 

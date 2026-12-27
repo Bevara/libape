@@ -1,5 +1,10 @@
 # libape
-This filter decodes Monkey's Audio (.ape) files using the Monkey's Audio SDK.
+This filter decodes Monkey's Audio files (.ape, versions 3.93 to 3.99, all compression levels), mono or stereo, to 16-bit sound, with the Monkey's Audio SDK. The sound leaves as it is decoded. Files of 24 bits lose their last 8. Later versions of the format (32 bits, more than two channels) are not supported.
+
+## Credits
+
+* [Monkey's Audio](https://www.monkeysaudio.com/) decodes the file. The format and its codec are by Matthew T. Ashland; the [port](https://github.com/fernandotcl/monkeys-audio) used here is by Frank Klemm, SuperMMX and Fernando Tarlá Cardoso Lemos. Licence: its own, see [LICENCE](LICENCE).
+* [GPAC](https://github.com/gpac/gpac), by Telecom Paris, is the framework of the filter. Licence: LGPL 2.1 or later.
 
 ## Requirements
 
